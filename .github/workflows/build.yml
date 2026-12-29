@@ -58,8 +58,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates cpio curl device-tree-compiler \
-            file flex gcc-aarch64-linux-gnu gzip libelf-dev libssl-dev libncurses-dev \
-            python3 rsync unzip zip
+            fakeroot file flex gcc-aarch64-linux-gnu gzip libelf-dev libssl-dev \
+            libncurses-dev python3 rsync unzip zip
           aarch64-linux-gnu-gcc --version | head -1
 
       - name: Fetch kernel source (upstream repo, pinned commit)
@@ -157,13 +157,66 @@ jobs:
             "lib/modules/$ver" etc/modprobe.d/camera-blacklist.conf
           echo "$ver" > ../build-kernelrelease.txt
 
-      - name: Stage kernel artifacts
+      - name: Build standalone Linux boot image (Alpine initramfs)
         run: |
           set -euxo pipefail
-          mkdir -p build
+          mkdir -p build/initramfs-root
           cp "$SRC/arch/arm64/boot/Image.gz" build/Image.gz
           cp "$SRC/arch/arm64/boot/dts/qcom/msm8917-samsung-j2y18lte.dtb" \
              build/msm8917-samsung-j2y18lte.dtb
+
+          # Self-contained Alpine Linux rootfs used as initramfs (RAM boot).
+          ALPINE_VER=3.25.1
+          ALPINE_SHA256=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
+          curl -fsSL --retry 3 -o alpine-minirootfs.tar.gz \
+            "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER%.*}/releases/aarch64/alpine-minirootfs-${ALPINE_VER}-aarch64.tar.gz"
+          echo "$ALPINE_SHA256  alpine-minirootfs.tar.gz" | sha256sum -c -
+          tar -xzf alpine-minirootfs.tar.gz -C build/initramfs-root --no-same-owner
+          install -m 0755 tools/linux-init build/initramfs-root/init
+          fakeroot sh -c '
+            cd build/initramfs-root
+            mkdir -p dev
+            [ -e dev/console ] || mknod -m 600 dev/console c 5 1
+            [ -e dev/null ] || mknod -m 666 dev/null c 1 3
+            find . -print0 | cpio --null -o --format=newc -R 0:0 2>/dev/null | gzip -9
+          ' > build/linux-initramfs.cpio.gz
+
+          # QCDT dtb blob expected by the Samsung bootloader.
+          python3 tools/mkdtbimg.py \
+            --template vendor/dtb-stock.img \
+            --dtb build/msm8917-samsung-j2y18lte.dtb \
+            --out build/dtb.img
+
+          # Separate Linux boot image (no Android 17 init/ramdisk).
+          python3 tools/pack_linux_boot.py \
+            --kernel build/Image.gz \
+            --ramdisk build/linux-initramfs.cpio.gz \
+            --dtb build/dtb.img \
+            --boot-out build/linux-boot.img
+
+          cat > build/LINUX-BOOT-README.txt <<'EOF'
+          Standalone mainline Linux boot image for Galaxy J2 Pro 2018 (j2y18lte)
+          =======================================================================
+
+          Files:
+            linux-boot.img            flash to the boot partition (TWRP: Install Image -> Boot)
+            Image.gz                  raw compressed mainline Linux 7.1.3 kernel
+            msm8917-samsung-j2y18lte.dtb  raw compiled device tree
+            dtb.img                   QCDT dtb blob used inside linux-boot.img
+            linux-initramfs.cpio.gz   Alpine minirootfs + /init (busybox shell)
+            modules-*.tar.gz          loadable kernel modules for this kernel
+
+          The initramfs boots Alpine Linux entirely from RAM.  Console options:
+            - USB serial gadget: /dev/ttyACM0 on the computer (115200 8N1)
+            - Hardware UART: /dev/ttyMSM0 @ 115200
+            - Framebuffer consoles: tty0 / tty1 (DRM simpledrm + fbcon)
+          Static USB network: usb0 on the phone is 172.16.42.1/24.
+          This image does not contain Android init, Android 17 ramdisk or GSI.
+
+          Alpine minirootfs source:
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz
+            sha256 ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
+          EOF
           ls -lh build
 
       - name: Source information (GPL)
@@ -209,8 +262,12 @@ jobs:
         with:
           name: j2pro-mainline-${{ env.KVER }}-kernel
           path: |
+            build/linux-boot.img
+            build/linux-initramfs.cpio.gz
+            build/dtb.img
             build/Image.gz
             build/msm8917-samsung-j2y18lte.dtb
+            build/LINUX-BOOT-README.txt
             build/SOURCE-INFO.txt
             build-kernel.config
             build-kernelrelease.txt
